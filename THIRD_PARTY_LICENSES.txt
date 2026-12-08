@@ -1,0 +1,38 @@
+agent-launcher — Third-Party Software and License Transparency Inventory
+Audit Date: 2026-10-01 (Pfad A Repository Hygiene, Level 1 SBOM)
+
+Runtime Dependencies:
+1. psutil (>=7.0.0)
+   License: BSD-3-Clause
+   Source: https://github.com/giampaolo/psutil
+   Scope: Cross-platform process tree inspection, PID validation, and birth timestamp anchoring
+
+2. filelock (>=3.16.0)
+   License: The Unlicense / CC0-1.0
+   Source: https://github.com/tox-dev/filelock
+   Scope: Deterministic cross-platform file locking for named registry claims
+
+3. claude-bridge (git+https://github.com/open201miles/claude-bridge.git@91963484c955c003e1154ee54e7fbc8cb0124b0b)
+   License: MIT License
+   Source: https://github.com/open201miles/claude-bridge
+   Scope: CLI session detection, bridge discovery, and provider instruction bindings
+
+Python Standard Library (>=3.10):
+- License: Python Software Foundation License (PSFL-2.0)
+- Modules: pathlib, subprocess, ctypes, argparse, json, time, os, sys, typing, uuid
+
+Development Dependencies:
+- pytest (>=8.0) — MIT License
+- ruff (>=0.12) — MIT / Apache-2.0
+
+Optional Dependencies:
+- coma — MIT License (https://github.com/open201miles/coma)
+
+Key Invariants:
+- INV-LOCAL-01: 100% Local-First / Zero-Egress execution
+- INV-UNPRIV-02: RunAsInvoker unprivileged execution
+- INV-WINJOB-03: Native Windows Job Object containment (KILL_ON_JOB_CLOSE)
+- INV-POSIX-04: POSIX process group containment
+- INV-CLAIM-05: Atomic named claims and anti-PID-reuse anchoring
+- INV-DRYRUN-06: Diagnostic doctor and read-only probe
+- INV-SLA-10: 48h acknowledgement, 5 business days triage, 30 calendar days remediation SLA

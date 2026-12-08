@@ -1,0 +1,5 @@
+# llm.txt — Compatibility Pointer
+
+Canonical LLM entry point: [llms.txt](llms.txt)
+Agent skill guide: [SKILL.md](SKILL.md)
+Documentation: [README.md](README.md) / [README_de.md](README_de.md)

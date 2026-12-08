@@ -1,0 +1,51 @@
+name: Providerless process gate
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  process-gate:
+    name: Process gate (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            python: '3.10'
+          - os: windows-latest
+            python: '3.12'
+          - os: macos-latest
+            python: '3.12'
+          - os: ubuntu-latest
+            python: '3.11'
+          - os: ubuntu-latest
+            python: '3.12'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      # Source-tree tests use no external claude-bridge installation or provider CLI.
+      - name: Install providerless test requirements
+        run: python -m pip install "pytest>=8,<10" "psutil>=5.9,<9" "filelock>=3,<4"
+      - name: "Test process gate without providers (Windows, gate files only)"
+        if: runner.os == 'Windows'
+        run: python -m pytest -q tests/test_process.py tests/test_multiline_batch.py tests/test_contributing.py tests/test_contract.py
+      # POSIX runs the full suite so POSIX-only regressions (process-group fence) surface.
+      - name: Test full suite (POSIX)
+        if: runner.os != 'Windows'
+        run: python -m pytest -q tests

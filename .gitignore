@@ -1,0 +1,46 @@
+__pycache__/
+*.pyc
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.venv/
+venv/
+dist/
+build/
+*.log
+.env
+config.local.json
+_archive/
+.idea/
+.vscode/
+data/
+*.sqlite
+*.sqlite3
+*.db
+*.tmp
+
+# Multi-Agent Lock System & Governance
+LOCK
+LOCK.*
+LOCK*.txt
+LOCK.permissions.json
+LOCK.user.*
+
+# Cloud-Sync Conflict Copies
+*conflicted copy*
+* (Kopie)*
+* (Copy)*
+
+# Patch & Build Cache Artifacts
+*.orig
+*.rej
+uv.lock
+!package-lock.json
+.hypothesis/
+.turbo/
+.nyc_output/
+.pytest_tmp/

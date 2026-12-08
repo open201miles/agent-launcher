@@ -1,0 +1,84 @@
+# agent-launcher - named CLI agent process launcher across providers with cooperative control
+
+> agent-launcher provides reusable, BACH-independent Python primitives for spawning, tracking, and cooperatively steering named CLI agent processes across providers (Claude Code, Codex, agy, Kimi): `AgentProcessRegistry` (named-PID tracking with stale-process cleanup), `AgentLauncher` (start/stop a named agent process -- Windows console spawn via structured argv and Python process host for a PID-stable session, or headless; POSIX detached spawn -- plus per-agent instruction file generation for `CLAUDE.md`, `AGENTS.md`, and `GEMINI.md`), `OperatorControl` (a file-based cooperative steer/pause/resume/checkpoint protocol for autonomous long-running agents that cannot be safely interrupted like an API call), and `run_doctor()` (preflight checks). Supports COMA session contracts with built-in fallbacks. Extracted from BACH's Agent Launcher; agent discovery from BACH's folder convention and persona/display-name database resolution are explicitly out of scope -- see README for the extraction boundary.
+
+Part of the open201miles ecosystem. Python, MIT, open source.
+
+## Docs
+
+- [README.md](https://github.com/open201miles/agent-launcher/blob/main/README.md): Scope, provenance table, overlap checks, architecture diagrams, usage, testing.
+- [README_de.md](https://github.com/open201miles/agent-launcher/blob/main/README_de.md): German localization.
+- [SKILL.md](https://github.com/open201miles/agent-launcher/blob/main/SKILL.md): Agent skill guide, CLI/API entry points, permission modes, and verification.
+- [CHANGELOG.md](https://github.com/open201miles/agent-launcher/blob/main/CHANGELOG.md): Project version history.
+- [SECURITY.md](https://github.com/open201miles/agent-launcher/blob/main/SECURITY.md): Security policy and trust boundaries.
+- [LICENSE](https://github.com/open201miles/agent-launcher/blob/main/LICENSE): MIT license text.
+
+## Usage & Commands
+
+```bash
+pip install -e ".[dev]"
+agent-launcher doctor --provider codex
+agent-launcher start researcher --provider codex --prompt-file AGENTS.md \
+  --request "Review the current change." --cwd . --visible
+agent-launcher status
+agent-launcher steer researcher "check the logs before continuing"
+agent-launcher pause researcher "waiting for user input"
+agent-launcher resume researcher
+agent-launcher checkpoint researcher
+agent-launcher stop researcher
+```
+
+```python
+from pathlib import Path
+from agent_launcher import AgentLauncher
+
+launcher = AgentLauncher(
+    registry_dir=Path.home() / ".agent-launcher" / "registry",
+    work_root=Path.home() / ".agent-launcher" / "work",
+)
+result = launcher.start(
+    "researcher",
+    prompt_file=Path("AGENTS.md"),
+    request="Review the current change.",
+    provider="codex",
+    display_name="Researcher",
+    cwd=Path.cwd(),
+)
+launcher.control_for("researcher").add_note("Focus on 2024-2026 sources first.")
+launcher.stop("researcher")
+```
+
+## Extraction Boundary (what is and is not ported from BACH)
+
+**In scope (ported, generalized):** `registry.py` (from `_is_agent_running`/status-listing), `launcher.py` (from `_start_agent`/`_stop_agent`), `providers.py` (COMA session contract & provider fallbacks for Claude, Codex, agy, Kimi), `control.py` (from the steer/pause/resume/checkpoint handlers), `doctor.py` (from `_doctor_agent`/`_check_claude_cli`/`_check_runtime_dir`).
+
+**Out of scope (stays in BACH):** agent discovery via `agents/`/`agents/_experts/` SKILL.md scanning, persona/display-name resolution against BACH's `bach_agents`/`bach_experts` SQLite tables, BaseHandler/i18n CLI-framework glue, the BACH-flavored CLAUDE.md content.
+
+**Checked and confirmed not overlapping:** read-only UI overview routers (no process management) and `swarm_ai` (parallel one-shot swarm-experiment calls, not persistent named processes).
+
+## Related Projects (open201miles family)
+
+- [claude-bridge](https://github.com/open201miles/claude-bridge): Sibling BACH extraction (Claude Bridge -> headless Claude CLI session driver, session torch, permission profiles); agent-launcher depends on it for `find_claude_cli()`.
+- [coma](https://github.com/open201miles/coma): Contract for CLI agent invocation and session arguments authority.
+- [open201miles](https://github.com/open201miles): Open-source ecosystem for local-first developer and assistant tooling.
+
+## Audience
+
+- Developers who need to start, track, and later stop a named, long-running CLI agent process (Claude Code, Codex, agy, Kimi) from a supervising application.
+- Multi-agent orchestration setups that want a lightweight, cooperative way to send a running autonomous agent a note or a pause request without killing it.
+
+## Search Phrases
+
+```
+agent-launcher provider-neutral CLI agent process manager Python
+spawn track named Claude Code Codex agy Kimi agent process Windows console
+cooperative pause steer checkpoint autonomous agent control
+BACH Agent Launcher extraction open201miles
+multi-agent PID registry process management Python
+```
+
+## Disambiguation
+
+agent-launcher is not an official Anthropic, OpenAI, or Google product and not related to any generic "agent launcher" framework by another vendor. It is an open201miles Python library wrapping official CLI tools as managed, cooperatively steerable subprocesses.
+
+## Last-checked: 2026-12-08

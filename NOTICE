@@ -1,0 +1,7 @@
+agent-launcher
+Copyright (c) 2026 Lukas Geiger
+
+This product is developed as part of the open201miles open-source ecosystem.
+Cooperative process supervisor and lifecycle management engine for named CLI agent processes across providers.
+Extracted from BACH's Agent Launcher (system/hub/agent_launcher.py) with independent clean-room generalization.
+Third-party dependency licenses and Level 1 SBOM transparency inventory are documented in THIRD_PARTY_LICENSES.md and THIRD_PARTY_LICENSES.txt.
