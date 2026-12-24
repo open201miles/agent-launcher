@@ -1,5 +1,9 @@
 # Security Policy
 
+> **Response times:** This is a small open-source project. All response times named in this repository are goals, not commitments.
+>
+> **Antwortzeiten:** Dies ist ein kleines Open-Source-Projekt. Alle in diesem Repository genannten Antwortzeiten sind Ziele, keine Zusagen.
+
 ## Supported version
 
 Security fixes target the current development branch (`0.2.x`).
@@ -7,7 +11,7 @@ Security fixes target the current development branch (`0.2.x`).
 ## Reporting
 
 Do not attach credentials or private configuration to a public issue.
-Please report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/open201miles/agent-launcher/security/advisories/new) (preferred), or email `lukisch@users.noreply.github.com` with the smallest reproducible description.
+Please report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/open201miles/agent-launcher/security/advisories/new) (preferred), or email `kontakt@lukas-geiger-ai.de` with the smallest reproducible description.
 
 ## Trust boundaries
 
