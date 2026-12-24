@@ -104,7 +104,7 @@ For confirmed security vulnerabilities affecting `agent-launcher`:
 
 ### Deutsch / Behebungsziel
 
-Für bestätigte Sicherheitslücken in `agent-launcher` gelten folgende Fristen:
+Für bestätigte Sicherheitslücken in `agent-launcher` streben wir folgende Zielzeiten an:
 - **Erste Bestätigung**: innerhalb von 48 Stunden
 - **Triage & Risikobewertung**: innerhalb von 5 Werktagen
 - **Behebung & Patch-Bereitstellung**: innerhalb von maximal 30 Kalendertagen (gemäß Richtlinie `INV-SLA-10`)
