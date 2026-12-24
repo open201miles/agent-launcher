@@ -102,7 +102,7 @@ For confirmed security vulnerabilities affecting `agent-launcher`:
 - **Triage & Risk Assessment**: within 5 business days
 - **Remediation & Fix Release**: within 30 calendar days (governed by invariant `INV-SLA-10`)
 
-### Deutsch / Behebungszusage
+### Deutsch / Behebungsziel
 
 Für bestätigte Sicherheitslücken in `agent-launcher` gelten folgende Fristen:
 - **Erste Bestätigung**: innerhalb von 48 Stunden
