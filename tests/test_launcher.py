@@ -1,9 +1,9 @@
 """Tests for AgentLauncher. Mocks subprocess.Popen/run entirely -- no real
 ``claude`` binary or Windows console is required to run this suite."""
 
-import subprocess
 import json
 import signal
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -697,3 +697,390 @@ def test_start_rejects_immediate_nonzero_exit_without_registry_entry(tmp_path, m
     assert result.pid is None
     assert "Exit 7" in result.message
     assert launcher.registry.load_metadata("early-exit") == {}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows provider identity and Job receipt")
+def test_tracked_provider_start_and_completion_are_bound_to_one_attempt(tmp_path, monkeypatch):
+    """Use a controlled Python child; never invoke an installed provider or model."""
+    from pathlib import Path
+
+    executable = str(Path(sys.executable).resolve())
+    project = tmp_path / "project"
+    project.mkdir()
+    launcher = AgentLauncher(
+        registry_dir=tmp_path / "registry", work_root=tmp_path / "work",
+    )
+    monkeypatch.setattr(launcher_module, "find_provider_cli", lambda *_args: executable)
+    monkeypatch.setattr(
+        launcher_module,
+        "build_provider_plan",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            commands=((executable, "-c", "import time; time.sleep(0.5); raise SystemExit(7)"),),
+            backend="controlled-test-stub", notices=(),
+        ),
+    )
+    attempt = "a" * 32
+
+    started = launcher.start(
+        "tracked-stub", "controlled test only", provider="codex",
+        permission_mode="full", headless=True, cwd=project,
+        track_provider=True, attempt_id=attempt, command_start_timeout=30,
+    )
+
+    assert started.ok is True, started.message
+    assert started.attempt_id == attempt
+    assert started.provider_start is not None
+    assert started.provider_start.attempt_id == attempt
+    assert started.provider_start.gate_pid == started.pid
+    assert started.provider_start.pid != started.pid
+    assert started.provider_start.cwd == project.resolve()
+    assert started.provider_start.executable == Path(executable)
+
+    completed = launcher.wait_for_completion("tracked-stub", attempt, timeout=30)
+    assert completed is not None
+    assert completed.attempt_id == attempt
+    assert completed.pid == started.provider_start.pid
+    assert completed.exit_code == 7
+    stored = launcher.registry.load_metadata("tracked-stub")
+    altered = dict(stored)
+    altered["provider_completion_receipt"] = dict(stored["provider_completion_receipt"])
+    altered["provider_completion_receipt"]["provider_pid"] += 1
+    assert launcher_module._provider_completion_from_metadata(
+        altered, started.provider_start,
+    ) is None
+
+    # Retry of the same completed attempt is an idempotent read, not a second spawn.
+    retried = launcher.start(
+        "tracked-stub", "controlled test only", provider="codex",
+        permission_mode="full", headless=True, cwd=project,
+        track_provider=True, attempt_id=attempt,
+    )
+    assert retried.ok is True
+    assert retried.provider_start == started.provider_start
+    assert retried.provider_completion == completed
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows venv uses a Python redirector")
+def test_tracked_provider_uses_direct_job_gate_from_windows_venv(tmp_path):
+    from pathlib import Path
+    from venv import EnvBuilder
+
+    environment = tmp_path / "venv"
+    EnvBuilder(with_pip=False).create(environment)
+    interpreter = environment / "Scripts" / "python.exe"
+    locations = (
+        Path(launcher_module.__file__).resolve().parents[1],
+        Path(registry_module.psutil.__file__).resolve().parents[1],
+        Path(sys.modules["filelock"].__file__).resolve().parents[1],
+    )
+    child = r"""
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+root = Path(sys.argv[1])
+sys.path[:0] = sys.argv[2:]
+from agent_launcher import AgentLauncher, launcher as backend
+
+assert sys.prefix != sys.base_prefix
+project = root / "project"
+project.mkdir()
+release = project / "allow-stub-exit"
+executable = str(Path(sys._base_executable).resolve())
+stub = ("from pathlib import Path; import time\n"
+        "for _ in range(600):\n"
+        "    if Path('allow-stub-exit').exists(): raise SystemExit(7)\n"
+        "    time.sleep(0.05)\n"
+        "raise SystemExit(43)\n")
+plan = SimpleNamespace(commands=((executable, "-c", stub),),
+                       backend="local-venv-stub", notices=())
+launcher = AgentLauncher(registry_dir=root / "registry", work_root=root / "work")
+attempt = "d" * 32
+with patch.object(backend, "find_provider_cli", return_value=executable), \
+        patch.object(backend, "build_provider_plan", return_value=plan):
+    try:
+        started = launcher.start(
+            "venv-stub", "test fixture", provider="codex", headless=True,
+            cwd=project, track_provider=True, attempt_id=attempt,
+            command_start_timeout=24,
+        )
+        assert started.ok, started.message
+        assert started.provider_start.gate_pid == started.pid
+        assert started.provider_start.pid != started.pid
+        assert started.provider_start.cwd == project
+    finally:
+        release.touch()
+completed = launcher.wait_for_completion("venv-stub", attempt, timeout=24)
+assert completed.pid == started.provider_start.pid
+assert completed.attempt_id == attempt
+assert completed.exit_code == 7
+"""
+    result = subprocess.run(
+        [str(interpreter), "-I", "-B", "-X", "utf8", "-c", child,
+         str(tmp_path), *(str(location) for location in locations)],
+        capture_output=True, encoding="utf-8", timeout=65,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows provider release recovery")
+def test_tracked_missing_provider_receipt_never_retries_possible_attempt(tmp_path, monkeypatch):
+    """An exec failure after durable release reservation stays ambiguous and non-replayable."""
+    from pathlib import Path
+
+    executable = str(Path(sys.executable).resolve())
+    project = tmp_path / "project"
+    project.mkdir()
+    launcher = AgentLauncher(
+        registry_dir=tmp_path / "registry", work_root=tmp_path / "work",
+    )
+    monkeypatch.setattr(launcher_module, "find_provider_cli", lambda *_args: executable)
+    missing = str(tmp_path / "absent-provider.exe")
+    monkeypatch.setattr(
+        launcher_module,
+        "build_provider_plan",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            commands=((missing, "--controlled-stub"),),
+            backend="controlled-missing-stub", notices=(),
+        ),
+    )
+    attempt = "b" * 32
+
+    failed = launcher.start(
+        "ambiguous-stub", "controlled test only", provider="codex",
+        permission_mode="full", headless=True, cwd=project,
+        track_provider=True, attempt_id=attempt, command_start_timeout=30,
+    )
+    assert failed.ok is False
+    metadata = launcher.registry.load_metadata("ambiguous-stub")
+    assert metadata["attempt_id"] == attempt
+    assert metadata["provider_start_possible"] is True
+    assert metadata.get("provider_start_receipt") is None
+
+    retried = launcher.start(
+        "ambiguous-stub", "controlled test only", provider="codex",
+        permission_mode="full", headless=True, cwd=project,
+        track_provider=True, attempt_id=attempt,
+    )
+    assert retried.ok is False
+    assert "recertification" in retried.message.lower()
+    assert launcher.registry.load_metadata("ambiguous-stub")["attempt_id"] == attempt
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows provider stop tombstone")
+def test_tracked_stop_preserves_attempt_tombstone_across_launcher_instances(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    executable = str(Path(sys.executable).resolve())
+    project = tmp_path / "project"
+    project.mkdir()
+    registry_dir, work_root = tmp_path / "registry", tmp_path / "work"
+    launcher = AgentLauncher(registry_dir=registry_dir, work_root=work_root)
+    monkeypatch.setattr(launcher_module, "find_provider_cli", lambda *_args: executable)
+    monkeypatch.setattr(
+        launcher_module,
+        "build_provider_plan",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            commands=((executable, "-c", "import time; time.sleep(20)"),),
+            backend="controlled-stop-stub", notices=(),
+        ),
+    )
+    attempt = "c" * 32
+    started = launcher.start(
+        "stopped-stub", "controlled test only", provider="codex",
+        permission_mode="full", headless=True, cwd=project,
+        track_provider=True, attempt_id=attempt, command_start_timeout=30,
+    )
+    assert started.ok is True, started.message
+
+    stopped = launcher.stop("stopped-stub")
+    assert stopped.ok is True, stopped.message
+    assert launcher.registry.load_metadata("stopped-stub") == {}
+    assert launcher.registry.attempt_was_stopped("stopped-stub", attempt)
+
+    restarted_launcher = AgentLauncher(registry_dir=registry_dir, work_root=work_root)
+    replay = restarted_launcher.start(
+        "stopped-stub", "controlled test only", provider="codex",
+        permission_mode="full", headless=True, cwd=project,
+        track_provider=True, attempt_id=attempt,
+    )
+    assert replay.ok is False
+    assert "already stopped" in replay.message.lower()
+    untracked_replay = restarted_launcher.start(
+        "stopped-stub", "controlled test only", provider="codex",
+        permission_mode="full", headless=True, cwd=project,
+        track_provider=False, attempt_id=attempt,
+    )
+    assert untracked_replay.ok is False
+    assert "requires track_provider" in untracked_replay.message
+
+    # A new attempt ID remains usable after the verified stop.
+    next_attempt = "d" * 32
+    next_start = restarted_launcher.start(
+        "stopped-stub", "controlled test only", provider="codex",
+        permission_mode="full", headless=True, cwd=project,
+        track_provider=True, attempt_id=next_attempt, command_start_timeout=30,
+    )
+    assert next_start.ok is True, next_start.message
+    assert next_start.attempt_id == next_attempt
+    assert restarted_launcher.stop("stopped-stub").ok is True
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows provider completion persistence race")
+def test_wait_for_completion_waits_for_inflight_terminal_persistence(tmp_path, monkeypatch):
+    import threading
+    import time
+    from pathlib import Path
+
+    executable = str(Path(sys.executable).resolve())
+    project = tmp_path / "project"
+    project.mkdir()
+    launcher = AgentLauncher(
+        registry_dir=tmp_path / "registry", work_root=tmp_path / "work",
+    )
+    monkeypatch.setattr(launcher_module, "find_provider_cli", lambda *_args: executable)
+    monkeypatch.setattr(
+        launcher_module,
+        "build_provider_plan",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            commands=((executable, "-c", "import time; time.sleep(1); raise SystemExit(4)"),),
+            backend="controlled-completion-race-stub", notices=(),
+        ),
+    )
+    attempt = "e" * 32
+    entered_persist = threading.Event()
+    release_persist = threading.Event()
+    original_update = launcher.registry.update_attempt
+
+    def delayed_completion_write(*args, **kwargs):
+        values = kwargs.get("values", {})
+        if values.get("provider_completion_state") == "complete":
+            entered_persist.set()
+            if not release_persist.wait(15):
+                return False
+        return original_update(*args, **kwargs)
+
+    monkeypatch.setattr(launcher.registry, "update_attempt", delayed_completion_write)
+    started = launcher.start(
+        "completion-race", "controlled test only", provider="codex",
+        permission_mode="full", headless=True, cwd=project,
+        track_provider=True, attempt_id=attempt, command_start_timeout=30,
+    )
+    assert started.ok is True, started.message
+    assert entered_persist.wait(15), "completion monitor did not reach persistence"
+    gate_ended = False
+    gate_deadline = time.monotonic() + 10
+    while time.monotonic() < gate_deadline:
+        try:
+            launcher.registry.owned_process(
+                "completion-race", launcher.registry.load_metadata("completion-race"),
+            )
+        except registry_module.AgentProcessIdentityError:
+            gate_ended = True
+            break
+        time.sleep(0.02)
+    assert gate_ended, "runner should have ended while persistence is paused"
+
+    result = {}
+    waiter = threading.Thread(
+        target=lambda: result.setdefault(
+            "receipt", launcher.wait_for_completion("completion-race", attempt, timeout=15),
+        ),
+        daemon=True,
+    )
+    waiter.start()
+    time.sleep(0.1)
+    assert waiter.is_alive(), "wait returned before the in-flight receipt was persisted"
+    release_persist.set()
+    waiter.join(timeout=15)
+    assert not waiter.is_alive()
+    assert result["receipt"].exit_code == 4
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows completion producer lifetime")
+def test_new_launcher_reports_completion_producer_loss_after_gate_exit(tmp_path):
+    import os
+    import time
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    project = tmp_path / "project"
+    project.mkdir()
+    registry_dir, work_root = tmp_path / "registry", tmp_path / "work"
+    attempt = "f" * 32
+    script = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        "from agent_launcher import launcher as launcher_module\n"
+        "from agent_launcher.launcher import AgentLauncher\n"
+        "executable = sys.executable\n"
+        "launcher_module.find_provider_cli = lambda *_args: executable\n"
+        "launcher_module.build_provider_plan = lambda *_args, **_kwargs: SimpleNamespace(\n"
+        "    commands=((executable, '-c', 'import time; time.sleep(2); raise SystemExit(3)'),),\n"
+        "    backend='controlled-producer-loss-stub', notices=(),\n"
+        ")\n"
+        "launcher = AgentLauncher(Path(sys.argv[1]), Path(sys.argv[2]))\n"
+        "result = launcher.start(\n"
+        "    'producer-loss', 'controlled test only', provider='codex',\n"
+        "    permission_mode='full', headless=True, cwd=Path(sys.argv[3]),\n"
+        f"    track_provider=True, attempt_id='{attempt}', command_start_timeout=30,\n"
+        ")\n"
+        "if not result.ok:\n"
+        "    print(result.message, file=sys.stderr, flush=True)\n"
+        "    sys.exit(9)\n"
+        "os._exit(0)\n"
+    )
+    child_env = dict(os.environ)
+    child_env["PYTHONPATH"] = str(repo_root)
+    child = subprocess.run(
+        [sys.executable, "-c", script, str(registry_dir), str(work_root), str(project)],
+        cwd=repo_root, env=child_env, capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert child.returncode == 0, child.stderr
+
+    observer = AgentLauncher(registry_dir=registry_dir, work_root=work_root)
+    metadata = observer.registry.load_metadata("producer-loss")
+    assert metadata["provider_completion_state"] == "pending"
+    assert not launcher_module._completion_producer_alive(
+        metadata["provider_completion_producer"],
+    )
+
+    # Wait until the controlled provider and its runner have both ended, so
+    # this exercises a lost writer rather than merely an in-flight child.
+    gate_ended = False
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        try:
+            observer.registry.owned_process("producer-loss", observer.registry.load_metadata("producer-loss"))
+        except registry_module.AgentProcessIdentityError:
+            gate_ended = True
+            break
+        time.sleep(0.02)
+    assert gate_ended, "controlled provider runner did not exit"
+
+    with pytest.raises(launcher_module.ProviderCompletionUnavailable, match="producer"):
+        observer.wait_for_completion("producer-loss", attempt, timeout=15)
+    final = observer.registry.load_metadata("producer-loss")
+    assert final["provider_completion_state"] == "unavailable"
+    assert final.get("provider_completion_receipt") is None
+
+
+def test_start_without_tracking_adds_nothing(tmp_path, monkeypatch):
+    launcher = _make_launcher(tmp_path, monkeypatch)
+    spawn, seen = launcher._spawn, {}
+
+    def capture(*args, **kwargs):
+        seen.update(kwargs)
+        return spawn(*args, **kwargs)
+
+    monkeypatch.setattr(launcher, "_spawn", capture)
+    result = launcher.start("alice", "x")
+
+    assert result.ok is True
+    assert (result.attempt_id, result.provider_start, result.provider_completion) == (None, None, None)
+    assert set(seen) == {"on_spawn", "on_spawn_fenced", "windows_fence", "command_start_timeout"}
+    added = {"attempt_id", "provider_start_possible", "provider_state",
+             "provider_completion_state", "provider_completion_producer"}
+    assert not added & set(launcher.registry.load_metadata("alice"))

@@ -136,6 +136,37 @@ schließt späte Nachkommen, die in der Launcher-Session bleiben; ein Provider,
 der `setsid()` aufruft oder aus der Session daemonisiert, bleibt ein separates
 Provider-Escape-Gate und wird nicht als beendet behauptet.
 
+### Optionale Windows-Belege für Provider-Versuche
+
+`AgentLauncher.start(..., track_provider=True)` aktiviert einen gesonderten,
+nur für Windows unterstützten Provider-Startvertrag. Standardmäßig bleibt das
+bisherige Startverhalten erhalten. Im Nachweis-Modus liefert der Aufruf eine
+Versuchs-ID und einen Providerbeleg mit PID und Erzeugungszeit, exakt
+aufgelöstem Arbeitsordner und Programm sowie der stabilen Runner-Identität und
+dem Job-Namen. Der Parent prüft das lebende Kind und die Job-Zugehörigkeit von
+Runner und Kind. `wait_for_completion(name, attempt_id, timeout=...)` gibt den
+passenden terminalen Exit-Beleg zurück, liefert bei einem Aufrufer-Timeout nur
+`None` oder wirft `ProviderCompletionUnavailable`, wenn vertrauenswürdige
+Abschluss-Evidenz fehlt. Endet der Runner, während ein gültiger Abschlussbeleg
+noch gespeichert wird, wartet der Aufruf bis zum Abschluss dieses Schreibens
+oder bis zum gesetzten Aufrufer-Timeout. Ein erneuter Aufruf derselben
+abgeschlossenen Versuchs-ID liest das Ergebnis; bei möglicher Freigabe ohne
+Startbeleg bleibt der Versuch offen und wird nicht erneut gestartet. Nach
+einem Stop mit bestätigter leerer Windows-Job-Gruppe verhindert ein dauerhafter
+Tombstone auch aus einer neuen Launcher-Instanz einen Neustart mit derselben
+Versuchs-ID. Ein neuer Versuch darf denselben Namen verwenden. PID und
+Erzeugungszeit des Completion-Produzenten werden vor der Freigabe gespeichert.
+Eine andere Launcher-Instanz erkennt einen beendeten oder ersetzten Producer,
+schreibt unter dem Namens-Claim den terminalen Zustand `unavailable` und wirft
+einen Fehler, statt unbegrenzt zu warten oder einen Aufrufer-Timeout als noch
+laufende Speicherung auszugeben.
+
+Der Modus verweigert POSIX vor jedem Start und lehnt undurchsichtige
+`.cmd`-/`.bat`-Ziele ab. Belege bestätigen Prozessidentität und Exitcode,
+nicht Providerbereitschaft, fachlichen Aufgabenabschluss oder eine Erlaubnis,
+externen Zustand zu ändern. Aufrufer ohne `track_provider` behalten das bisherige
+Verhalten.
+
 Die Claude-Erkennung nutzt weiter
 [`claude-bridge`](https://github.com/open201miles/claude-bridge)s
 `find_claude_cli()`. Codex, agy und Kimi verwenden ihren jeweiligen

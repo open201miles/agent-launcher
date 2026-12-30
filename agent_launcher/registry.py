@@ -17,18 +17,21 @@ callback before release; liveness alone is not enough to prevent two starts.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import os
-import psutil
 import re
+import secrets
 import subprocess
 import sys
-import ctypes
+from datetime import datetime, timezone
 from ctypes import POINTER, byref, wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+
+import psutil
 
 
 @dataclass
@@ -236,6 +239,11 @@ class AgentProcessRegistry:
             or created <= 0
         ):
             return False
+        # Once the parent has recorded that provider release may occur, a
+        # missing terminal receipt is ambiguous even after the gate PID exits.
+        # Keep the attempt for explicit reconciliation instead of retrying it.
+        if data.get("provider_start_possible") is True:
+            return False
         try:
             process = psutil.Process(pid)
             if process.create_time() == float(created) and process.is_running():
@@ -252,6 +260,97 @@ class AgentProcessRegistry:
             return self.unregister(name)
         except OSError:
             return False
+
+    def update_attempt(self, name: str, *, gate_pid: int, gate_create_time: float,
+                       attempt_id: str, values: dict) -> bool:
+        """Update one matching launch attempt; caller holds its named launch claim."""
+        data = self.load_metadata(name)
+        if (data.get("name") != name or data.get("pid") != gate_pid
+                or data.get("process_create_time") != gate_create_time
+                or data.get("attempt_id") != attempt_id
+                or data.get("launch_state") not in {"pending", "active"}
+                or not isinstance(values, dict)):
+            return False
+        data.update(values)
+        path = self._pid_path(name)
+        temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+        try:
+            with temporary.open("x", encoding="utf-8") as handle:
+                handle.write(json.dumps(data, indent=2, ensure_ascii=False))
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        except OSError:
+            temporary.unlink(missing_ok=True)
+            return False
+        return self.load_metadata(name) == data
+
+    def attempt_was_stopped(self, name: str, attempt_id: str) -> bool:
+        """Fail closed when a verified-stop tombstone already names an attempt."""
+        validate_agent_name(name)
+        if not isinstance(attempt_id, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt_id):
+            raise ValueError("attempt_id must be 32 lowercase hexadecimal characters")
+        path = self.registry_dir / f"{name}.attempts" / f"{attempt_id}.json"
+        try:
+            path.stat()
+        except FileNotFoundError:
+            return False
+        return True
+
+    def record_stopped_attempt(self, metadata: dict) -> bool:
+        """Durably tombstone a provider attempt after its Job is verified empty.
+
+        Callers hold the named launch claim. The separate history file survives
+        normal PID-record removal and does not change legacy stop semantics.
+        """
+        if not isinstance(metadata, dict):
+            return False
+        name, attempt_id = metadata.get("name"), metadata.get("attempt_id")
+        if (not isinstance(name, str) or not isinstance(attempt_id, str)
+                or not re.fullmatch(r"[0-9a-f]{32}", attempt_id)
+                or metadata.get("provider_start_possible") is not True):
+            return False
+        path = self.registry_dir / f"{validate_agent_name(name)}.attempts" / f"{attempt_id}.json"
+        data = {
+            "name": name,
+            "attempt_id": attempt_id,
+            "state": "stopped",
+            "stopped_at": datetime.now(timezone.utc).isoformat(),
+            "pid": metadata.get("pid"),
+            "process_create_time": metadata.get("process_create_time"),
+            "fence": metadata.get("fence"),
+            "provider_start_receipt": metadata.get("provider_start_receipt"),
+            "provider_completion_receipt": metadata.get("provider_completion_receipt"),
+            "job_empty_verified": True,
+        }
+        temporary = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists():
+                prior = json.loads(path.read_text(encoding="utf-8"))
+                return (
+                    isinstance(prior, dict)
+                    and prior.get("name") == name
+                    and prior.get("attempt_id") == attempt_id
+                    and prior.get("state") == "stopped"
+                    and prior.get("job_empty_verified") is True
+                )
+            temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+            with temporary.open("x", encoding="utf-8") as handle:
+                handle.write(json.dumps(data, indent=2, ensure_ascii=False))
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        except (OSError, ValueError, TypeError):
+            try:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+        return self.attempt_was_stopped(name, attempt_id)
 
     def mark_launch_active(self, name: str, pid: int, created: float) -> bool:
         """Finalize a matching pending receipt without recapturing its birth."""
