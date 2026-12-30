@@ -588,6 +588,10 @@ def _wait_command_start(fd: int, proc, timeout: float = 5.0, *, tracked: bool = 
 
     Windows sends S only after Popen created the last child. POSIX closes
     this non-inheritable writer on successful final exec; E reports failure.
+
+    A short command may have finished before the parent reads the receipt. The
+    receipt stays in the pipe, so read it; _confirm_running then reports the exit
+    code. Only an exited runner without a receipt is refused here.
     """
     deadline = time.monotonic() + timeout
     if sys.platform == "win32":
@@ -605,8 +609,8 @@ def _wait_command_start(fd: int, proc, timeout: float = 5.0, *, tracked: bool = 
         import select
 
     while True:
-        if not tracked and proc.poll() is not None:
-            raise ProcessIdentityError(proc.pid, "runner exited before last command receipt")
+        # Sample before looking at the pipe: a receipt written before exit is then visible.
+        exited = not tracked and proc.poll() is not None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ProcessIdentityError(proc.pid, "last command receipt deadline exceeded")
@@ -623,9 +627,13 @@ def _wait_command_start(fd: int, proc, timeout: float = 5.0, *, tracked: bool = 
                     return
                 raise ProcessIdentityError(proc.pid, "last command receipt pipe closed")
             if not available.value:
+                if exited:
+                    raise ProcessIdentityError(proc.pid, "runner exited before last command receipt")
                 time.sleep(min(0.02, remaining))
                 continue
         elif not select.select([fd], [], [], min(remaining, 0.05))[0]:
+            if exited:
+                raise ProcessIdentityError(proc.pid, "runner exited before last command receipt")
             continue
         signal = os.read(fd, 1)
         if sys.platform == "win32":
@@ -635,8 +643,6 @@ def _wait_command_start(fd: int, proc, timeout: float = 5.0, *, tracked: bool = 
             raise ProcessIdentityError(proc.pid, "last command exec failed")
         elif signal != b"":
             raise ProcessIdentityError(proc.pid, "last command exec receipt invalid")
-        if not tracked and proc.poll() is not None:
-            raise ProcessIdentityError(proc.pid, "runner exited after last command receipt")
         return
 
 

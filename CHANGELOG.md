@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+- Fix: a command that finished before the parent read the start receipt was reported as an identity error
+  ("runner exited before last command receipt"). It is now reported with its real exit code.
 - Add opt-in Windows provider-attempt receipts (`AgentLauncher.start(track_provider=True)`): bind an attempt ID to the
   live provider PID/birth, exact resolved CWD/executable, runner birth and Job, then expose a matching terminal exit
   receipt through `wait_for_completion`. Legacy callers are unchanged; POSIX and opaque batch targets refuse before
