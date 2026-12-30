@@ -122,6 +122,34 @@ closed and retain the record. This closes late descendants that remain in the
 launcher session; a provider that calls `setsid()` or daemonizes out of that
 session remains a separate provider-escape gate and is not claimed stopped.
 
+### Optional Windows provider attempt receipts
+
+`AgentLauncher.start(..., track_provider=True)` opts a caller into a separate
+Windows-only provider-start contract. The default remains the legacy start
+result. In tracked mode, the caller receives an attempt ID and a provider
+receipt containing the provider PID/birth, exact resolved CWD/executable, the
+stable runner identity and its Job name. The parent checks the live child and
+both Job memberships before accepting this receipt. `wait_for_completion(name,
+attempt_id, timeout=...)` returns a matching terminal exit receipt, returns
+`None` only on caller timeout, or raises `ProviderCompletionUnavailable` when
+the completion observer records a terminal evidence failure. If the runner
+has ended while a valid completion frame is still being persisted, the call
+keeps polling until that write finishes or the caller's timeout expires. A
+same-attempt retry reads an already stored terminal result; a start whose
+release may have happened but lacks a start receipt stays pending and is not
+restarted. After a tracked attempt is stopped with its Windows Job verified
+empty, a durable tombstone prevents that attempt ID from launching again,
+including from a new launcher instance. A new attempt ID may reuse the stopped
+name. The completion producer PID and birth time are saved before release. A
+wait from another launcher instance detects an ended or replaced producer,
+records `unavailable` under the named claim, and raises instead of waiting
+forever or reporting a caller timeout as if persistence were still active.
+
+This opt-in refuses POSIX before spawning and refuses opaque `.cmd`/`.bat`
+targets. Receipts establish process identity and exit, not provider readiness,
+task completion, or permission to write external state. Existing callers that
+omit `track_provider` keep the previous behavior.
+
 Claude detection still uses [`claude-bridge`](https://github.com/open201miles/claude-bridge)'s
 `find_claude_cli()`. Codex, agy, and Kimi use their executable names. [COMA 0.3](https://github.com/open201miles/coma)'s
 session planner is the preferred argv authority; the bundled fallback is used

@@ -8,10 +8,15 @@ schema (bach_agents/bach_experts), agent-folder scanning convention
 scope and provenance.
 """
 
-from .registry import AgentProcessRegistry, AgentRecord
-from .launcher import AgentLauncher, StartResult
 from .control import OperatorControl
-from .doctor import run_doctor, DoctorReport
+from .doctor import DoctorReport, run_doctor
+from .launcher import (
+    AgentLauncher,
+    ProviderCompletionReceipt,
+    ProviderCompletionUnavailable,
+    ProviderStartReceipt,
+    StartResult,
+)
 from .process import spawn_named_process
 from .providers import (
     INSTRUCTION_FILES,
@@ -22,24 +27,28 @@ from .providers import (
     find_provider_cli,
     instruction_filename,
 )
+from .registry import AgentProcessRegistry, AgentRecord
 
 __version__ = "0.2.0"
 
 __all__ = [
-    "AgentProcessRegistry",
-    "AgentRecord",
-    "AgentLauncher",
-    "StartResult",
-    "OperatorControl",
-    "run_doctor",
-    "DoctorReport",
-    "spawn_named_process",
     "INSTRUCTION_FILES",
     "PROVIDERS",
+    "AgentLauncher",
+    "AgentProcessRegistry",
+    "AgentRecord",
+    "DoctorReport",
+    "OperatorControl",
+    "ProviderCompletionReceipt",
+    "ProviderCompletionUnavailable",
     "ProviderError",
     "ProviderPlan",
+    "ProviderStartReceipt",
+    "StartResult",
+    "__version__",
     "build_provider_plan",
     "find_provider_cli",
     "instruction_filename",
-    "__version__",
+    "run_doctor",
+    "spawn_named_process",
 ]
