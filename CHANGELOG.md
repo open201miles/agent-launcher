@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+- Fix: a command that finished before the parent read the start receipt was reported as an identity error
+  ("runner exited before last command receipt"). It is now reported with its real exit code.
 - Fix: multi-line requests were silently cut after the first line on Windows when the provider starts through a
   `.cmd`/`.bat` shim (npm `codex.cmd`; T-20261129-953607913): `cmd.exe` ends a `%VAR%` expansion, and the shim's own
   `%*`, at the first line break. `spawn_named_process` now starts the Node entry point of a recognised npm shim

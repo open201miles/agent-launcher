@@ -898,3 +898,35 @@ def test_windows_shell_free_runner_reports_real_immediate_exit(tmp_path, monkeyp
                 if key in os.environ
             },
         )
+
+
+@pytest.mark.usefixtures("slow_host_gates")
+def test_late_parent_still_gets_the_real_exit_code(tmp_path, monkeypatch):
+    """A runner that finished before the parent looks has still sent its receipt."""
+    real_start = process_module._wait_command_start
+
+    def late(fd, proc, timeout):
+        proc.wait(timeout=60)
+        return real_start(fd, proc, timeout=timeout)
+
+    monkeypatch.setattr(process_module, "_wait_command_start", late)
+    with pytest.raises(ProcessStartError, match="Exit 7"):
+        spawn_named_process(
+            "exit-fixture", "Exit-Fixture", [sys.executable, "-c", "raise SystemExit(7)"],
+            tmp_path, headless=True,
+        )
+
+
+@pytest.mark.parametrize("sent", [b"E", b"X"] + ([b""] if sys.platform == "win32" else []))
+def test_finished_runner_without_a_valid_start_receipt_is_still_refused(sent):
+    # POSIX signals success by EOF, so the empty pipe is a refusal on Windows only.
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, sent)
+        os.close(write_fd)
+        proc = MagicMock(pid=4242)
+        proc.poll.return_value = 7
+        with pytest.raises(ProcessIdentityError):
+            process_module._wait_command_start(read_fd, proc)
+    finally:
+        os.close(read_fd)
