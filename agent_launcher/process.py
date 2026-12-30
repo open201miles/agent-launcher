@@ -28,20 +28,20 @@ import math
 import os
 import re
 import secrets
+import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path, PureWindowsPath
-import shlex
-import stat
 from typing import Callable, Mapping, Optional
 
 import psutil
 
 from .windows_jobs import WindowsJob
-
 
 STARTUP_CONFIRM_TIMEOUT = 1.0 if sys.platform == "win32" else 0.5
 _CHILD_CONFIRM_TIMEOUT = 0.2
@@ -132,6 +132,7 @@ import struct
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 
 
 _BATCH_SUFFIXES = {".bat", ".cmd"}
@@ -173,6 +174,48 @@ def _resolved_command(command: list[str]) -> list[str]:
     else:
         resolved = shutil.which(executable) or executable
     return [resolved, *command[1:]]
+
+
+def _write_event(fd: int, value: dict) -> None:
+    data = json.dumps(value, ensure_ascii=True, sort_keys=True,
+                      separators=(",", ":")).encode("utf-8")
+    if not 0 < len(data) <= 65536:
+        raise ValueError("provider event is outside the frame limit")
+    frame = struct.pack("!I", len(data)) + data
+    offset = 0
+    while offset < len(frame):
+        offset += os.write(fd, frame[offset:])
+
+
+def _process_create_time(pid: int) -> float:
+    """Read the child's kernel creation FILETIME without site-package imports."""
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("low", ctypes.c_ulong), ("high", ctypes.c_ulong)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.GetProcessTimes.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    handle = kernel32.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        raise OSError(ctypes.get_last_error(), "OpenProcess failed")
+    try:
+        created, exited, kernel, user = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+        if not kernel32.GetProcessTimes(
+            handle, ctypes.byref(created), ctypes.byref(exited),
+            ctypes.byref(kernel), ctypes.byref(user),
+        ):
+            raise OSError(ctypes.get_last_error(), "GetProcessTimes failed")
+        ticks = (created.high << 32) | created.low
+        return ticks / 10_000_000 - 11_644_473_600
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def _batch_invocation(command: list[str], root: Path, index: int, nonce: str):
@@ -313,12 +356,49 @@ def main() -> int:
                         # The child may already be running. Keep this host
                         # attached to it; the parent will fail without S.
                         pass
-                    os.close(start_fd)
-                    start_fd = -1
+                    if not payload.get("track_provider"):
+                        os.close(start_fd)
+                        start_fd = -1
+                    if payload.get("track_provider"):
+                        try:
+                            started = {
+                                "kind": "provider-start.v1",
+                                "attempt_id": payload["attempt_id"],
+                                "gate_pid": payload["gate_pid"],
+                                "gate_create_time": payload["gate_create_time"],
+                                "provider_pid": child.pid,
+                                "provider_create_time": _process_create_time(child.pid),
+                                "provider_parent_pid": payload["gate_pid"],
+                                "provider_cwd": str(Path(payload["cwd"]).resolve(strict=True)),
+                                "provider_exe": str(Path(command[0]).resolve(strict=True)),
+                                "fence": payload.get("fence"),
+                            }
+                            _write_event(start_fd, started)
+                        except Exception as exc:
+                            # The command may already be live. Omit its receipt and
+                            # retain the caller's pending attempt for reconciliation.
+                            print(f"agent-launcher: provider identity unavailable: {type(exc).__name__}",
+                                  file=sys.stderr, flush=True)
+                            break
                 try:
                     returncode = child.wait(timeout=payload["child_confirm_timeout"])
                 except subprocess.TimeoutExpired:
                     returncode = child.wait()
+                if index == len(payload["commands"]) - 1 and payload.get("track_provider"):
+                    try:
+                        _write_event(start_fd, {
+                            "kind": "provider-completion.v1",
+                            "attempt_id": payload["attempt_id"],
+                            "gate_pid": payload["gate_pid"],
+                            "provider_pid": child.pid,
+                            "provider_create_time": started["provider_create_time"],
+                            "provider_cwd": started["provider_cwd"],
+                            "provider_exe": started["provider_exe"],
+                            "exit_code": int(returncode),
+                            "completed_at": datetime.now(timezone.utc).isoformat(),
+                        })
+                    except (OSError, ValueError, KeyError):
+                        pass
                 if returncode != 0:
                     break
                 if index == len(payload["commands"]) - 1:
@@ -503,7 +583,7 @@ def _wait_parent_ack(fd: int, proc, timeout: float = 5.0) -> None:
         return
 
 
-def _wait_command_start(fd: int, proc, timeout: float = 5.0) -> None:
+def _wait_command_start(fd: int, proc, timeout: float = 5.0, *, tracked: bool = False) -> None:
     """Require the inherited runner's final-command receipt after GO.
 
     Windows sends S only after Popen created the last child. POSIX closes
@@ -530,7 +610,7 @@ def _wait_command_start(fd: int, proc, timeout: float = 5.0) -> None:
 
     while True:
         # Sample before looking at the pipe: a receipt written before exit is then visible.
-        exited = proc.poll() is not None
+        exited = not tracked and proc.poll() is not None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ProcessIdentityError(proc.pid, "last command receipt deadline exceeded")
@@ -540,6 +620,11 @@ def _wait_command_start(fd: int, proc, timeout: float = 5.0) -> None:
                 ctypes.c_void_p(handle), None, 0, None,
                 ctypes.byref(available), None,
             ):
+                if tracked:
+                    signal = os.read(fd, 1)
+                    if signal != b"S":
+                        raise ProcessIdentityError(proc.pid, "tracked provider start receipt missing")
+                    return
                 raise ProcessIdentityError(proc.pid, "last command receipt pipe closed")
             if not available.value:
                 if exited:
@@ -559,6 +644,85 @@ def _wait_command_start(fd: int, proc, timeout: float = 5.0) -> None:
         elif signal != b"":
             raise ProcessIdentityError(proc.pid, "last command exec receipt invalid")
         return
+
+
+def _read_provider_frame(fd: int, *, timeout: float | None) -> dict:
+    """Read one bounded structured event from the runner-only anonymous pipe."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.PeekNamedPipe.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p,
+        ]
+        kernel32.PeekNamedPipe.restype = ctypes.c_int
+        handle = msvcrt.get_osfhandle(fd)
+    else:
+        import select
+
+    def read_exact(count: int) -> bytes:
+        result = bytearray()
+        while len(result) < count:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError("provider event receipt deadline exceeded")
+            if sys.platform == "win32":
+                available = ctypes.c_ulong()
+                if not kernel32.PeekNamedPipe(
+                    ctypes.c_void_p(handle), None, 0, None, ctypes.byref(available), None,
+                ):
+                    try:
+                        chunk = os.read(fd, count - len(result))
+                    except OSError as exc:
+                        raise OSError("provider event pipe closed") from exc
+                    if not chunk:
+                        raise OSError("provider event pipe reached EOF")
+                    result.extend(chunk)
+                    continue
+                if not available.value:
+                    time.sleep(0.01 if remaining is None else min(0.01, remaining))
+                    continue
+                chunk = os.read(fd, min(count - len(result), available.value))
+            else:
+                if not select.select([fd], [], [], 0.05 if remaining is None else min(0.05, remaining))[0]:
+                    continue
+                chunk = os.read(fd, count - len(result))
+            if not chunk:
+                raise OSError("provider event pipe reached EOF")
+            result.extend(chunk)
+        return bytes(result)
+
+    size = struct.unpack("!I", read_exact(4))[0]
+    if not 0 < size <= 65536:
+        raise ValueError("provider event frame is outside the size limit")
+    value = json.loads(read_exact(size).decode("utf-8"))
+    if not isinstance(value, dict):
+        raise TypeError("provider event payload is not an object")
+    return value
+
+
+def _monitor_provider_completion(fd: int, on_complete, on_error) -> None:
+    def run() -> None:
+        try:
+            event = _read_provider_frame(fd, timeout=None)
+            if event.get("kind") != "provider-completion.v1" or not on_complete(event):
+                raise ProcessIdentityError(0, "provider completion receipt rejected")
+        except Exception as exc:
+            if on_error is not None:
+                try:
+                    on_error(exc)
+                except Exception:
+                    pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    threading.Thread(target=run, name="agent-launcher-provider-completion", daemon=True).start()
 
 
 def _send_parent_go(fd: int) -> None:
@@ -591,6 +755,12 @@ def spawn_named_process(
     on_spawn_fenced: Callable[[int, str | None, float | None, dict], bool] | None = None,
     windows_fence: bool = False,
     command_start_timeout: float | None = None,
+    track_provider: bool = False,
+    attempt_id: str | None = None,
+    on_provider_start: Callable[[dict], bool] | None = None,
+    on_provider_release_possible: Callable[[str, int, float], bool] | None = None,
+    on_provider_complete: Callable[[dict], bool] | None = None,
+    on_provider_error: Callable[[Exception], None] | None = None,
 ) -> tuple:
     """Starts ``cmd`` under a stable, trackable PID. Returns ``(pid, window_title)``
     (``window_title`` is ``None`` on POSIX, where there is no console title).
@@ -606,9 +776,24 @@ def spawn_named_process(
     fenced callback is opt-in for non-AgentLauncher callers until their
     registry can store and enforce the receipt.
     """
+    if type(track_provider) is not bool:
+        raise ValueError("track_provider must be a bool")
+    if track_provider:
+        if sys.platform != "win32":
+            raise NotImplementedError("provider attempt receipts are currently supported on Windows only")
+        if (not windows_fence or on_provider_start is None
+                or on_provider_release_possible is None or on_provider_complete is None):
+            raise ValueError("provider tracking requires a Windows Job and all receipt callbacks")
+    elif any(callback is not None for callback in (
+            on_provider_start, on_provider_release_possible, on_provider_complete, on_provider_error)):
+        raise ValueError("provider callbacks require track_provider=True")
+
     commands = _command_chain(cmd)
     if sys.platform == "win32":
         commands = _prepare_batch_commands(commands)
+        if track_provider and any(Path(command[0]).suffix.lower() in _BATCH_SHIM_SUFFIXES
+                                  for command in commands):
+            raise ValueError("provider receipts refuse opaque Windows batch shims")
     if command_start_timeout is None:
         command_start_timeout = (
             _CHAIN_COMMAND_START_TIMEOUT if len(commands) > 1
@@ -625,7 +810,9 @@ def spawn_named_process(
             raise ValueError("command_start_timeout must be between 0.1 and 3600 seconds")
     actual_cwd = Path(launch_cwd or work_dir)
     child_env = dict(env) if env is not None else None
-    gate_token = secrets.token_hex(16)
+    gate_token = attempt_id or secrets.token_hex(16)
+    if not isinstance(gate_token, str) or not re.fullmatch(r"[0-9a-f]{32}", gate_token):
+        raise ValueError("attempt_id must be 32 lowercase hexadecimal characters")
     gate_path = work_dir / f".spawn-gate-{gate_token}"
     if sys.platform == "win32":
         # A Python host keeps one stable, tree-owning PID. Native executables
@@ -648,11 +835,21 @@ def spawn_named_process(
             "pause_after_exit": not headless,
             "gate_token": gate_token,
             "gate_path": str(gate_path),
+            "track_provider": track_provider,
         }
         manifest.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
         creation_flags = subprocess.CREATE_NO_WINDOW if headless else subprocess.CREATE_NEW_CONSOLE
-        executable = str(Path(sys.executable).resolve())
+        python = sys.executable
+        if track_provider and sys.prefix != sys.base_prefix:
+            # The Windows venv redirector adds an intermediate PID. Launch
+            # the real interpreter directly so the recorded gate is the
+            # provider's parent, preserving venv configuration as CPython
+            # multiprocessing does in popen_spawn_win32.
+            python = sys._base_executable
+            child_env = os.environ.copy() if child_env is None else child_env
+            child_env["__PYVENV_LAUNCHER__"] = sys.executable
+        executable = str(Path(python).resolve())
         import msvcrt
         job = WindowsJob.create(f"Local\\agent-launcher-{gate_token}") if windows_fence else None
         fence_receipt = (
@@ -705,6 +902,11 @@ def spawn_named_process(
                 proc, name, work_dir, gate_token, gate_path, title, on_spawn,
                 write_fd, ack_read_fd, payload, command_start_timeout,
                 fence_receipt=fence_receipt, on_spawn_fenced=on_spawn_fenced,
+                track_provider=track_provider,
+                on_provider_start=on_provider_start,
+                on_provider_release_possible=on_provider_release_possible,
+                on_provider_complete=on_provider_complete,
+                on_provider_error=on_provider_error,
             )
         finally:
             if job:
@@ -712,7 +914,7 @@ def spawn_named_process(
             os.close(write_fd)
             if read_fd >= 0:
                 os.close(read_fd)
-            if ack_read_fd >= 0:
+            if ack_read_fd >= 0 and not payload.get("_event_pipe_transferred"):
                 os.close(ack_read_fd)
             if ack_write_fd >= 0:
                 os.close(ack_write_fd)
@@ -784,7 +986,12 @@ def _certify_and_release(
     *,
     fence_receipt: dict | None = None,
     on_spawn_fenced: Callable[[int, str | None, float | None, dict], bool] | None = None,
-) -> tuple[int, str | None]:
+    track_provider: bool = False,
+    on_provider_start: Callable[[dict], bool] | None = None,
+    on_provider_release_possible: Callable[[str, int, float], bool] | None = None,
+    on_provider_complete: Callable[[dict], bool] | None = None,
+    on_provider_error: Callable[[Exception], None] | None = None,
+) -> tuple:
     """Persist identity and caller's registry receipt before any provider command."""
     _confirm_running(proc)
     created = None
@@ -803,6 +1010,9 @@ def _certify_and_release(
     ):
         created = None
     receipt = work_dir / f"spawn_record_{token}.json"
+    if track_provider:
+        payload.update({"attempt_id": token, "gate_pid": proc.pid,
+                        "gate_create_time": created, "fence": fence_receipt})
     try:
         receipt.write_text(
             json.dumps({"name": name, "pid": proc.pid, "process_create_time": created,
@@ -822,6 +1032,8 @@ def _certify_and_release(
             raise ProcessIdentityError(proc.pid, "providerless gate expired before release")
         _send_parent_frame(write_fd, payload)
         _wait_parent_ack(ack_read_fd, proc)
+        if track_provider and not on_provider_release_possible(token, proc.pid, created):
+            raise ProcessIdentityError(proc.pid, "provider attempt could not be durably reserved")
         _send_parent_go(write_fd)
     except Exception:
         # Only Windows Popen has a held process handle for a safe immediate
@@ -840,12 +1052,30 @@ def _certify_and_release(
         raise
     # After GO, command execution may already have begun. Missing receipts
     # fail closed but do not enter the providerless Popen-abort path.
-    _wait_command_start(ack_read_fd, proc, timeout=command_start_timeout)
+    if track_provider:
+        _wait_command_start(ack_read_fd, proc, timeout=command_start_timeout, tracked=True)
+    else:
+        _wait_command_start(ack_read_fd, proc, timeout=command_start_timeout)
+    provider_receipt = None
+    if track_provider:
+        provider_receipt = _read_provider_frame(ack_read_fd, timeout=command_start_timeout)
+        if (provider_receipt.get("kind") != "provider-start.v1"
+                or provider_receipt.get("attempt_id") != token
+                or provider_receipt.get("gate_pid") != proc.pid
+                or provider_receipt.get("gate_create_time") != created
+                or not on_provider_start(provider_receipt)):
+            raise ProcessIdentityError(proc.pid, "provider start receipt was rejected")
+        _monitor_provider_completion(
+            ack_read_fd, on_provider_complete, on_provider_error,
+        )
+        payload["_event_pipe_transferred"] = True
     # Nach Freigabe die alte Immediate-Exit-Prüfung erhalten. Der Provider
     # kann jetzt tatsächlich laufen; Fehler dürfen ihn nicht als providerlosen
     # Starter behandeln und blind terminieren.
-    _confirm_running(proc)
-    return proc.pid, title
+    if not track_provider:
+        _confirm_running(proc)
+        return proc.pid, title
+    return proc.pid, title, provider_receipt
 
 
 def _confirm_running(process, timeout: float = STARTUP_CONFIRM_TIMEOUT) -> None:

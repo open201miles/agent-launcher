@@ -3,6 +3,15 @@
 ## [Unreleased]
 - Fix: a command that finished before the parent read the start receipt was reported as an identity error
   ("runner exited before last command receipt"). It is now reported with its real exit code.
+- Add opt-in Windows provider-attempt receipts (`AgentLauncher.start(track_provider=True)`): bind an attempt ID to the
+  live provider PID/birth, exact resolved CWD/executable, runner birth and Job, then expose a matching terminal exit
+  receipt through `wait_for_completion`. Legacy callers are unchanged; POSIX and opaque batch targets refuse before
+  start. Attempts whose release may have happened but lack a verified receipt remain pending and cannot be replayed.
+  A verified tracked stop persists an attempt tombstone before removing the active PID record. Completion waits keep
+  observing a runner-ended attempt while its terminal frame is being persisted, through the caller's timeout.
+  The completion writer's PID/birth is persisted before provider release; a later launcher marks the result unavailable
+  when that exact producer has exited or changed identity.
+  These receipts prove process identity/exit only, not provider readiness or task completion.
 - Fix: multi-line requests were silently cut after the first line on Windows when the provider starts through a
   `.cmd`/`.bat` shim (npm `codex.cmd`; T-20261129-953607913): `cmd.exe` ends a `%VAR%` expansion, and the shim's own
   `%*`, at the first line break. `spawn_named_process` now starts the Node entry point of a recognised npm shim
